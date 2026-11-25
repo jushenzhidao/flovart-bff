@@ -191,14 +191,27 @@ def test_submit_url_with_trailing_slash_and_path_base(monkeypatch):
 # ---------------------------------------------------------------------------
 # 3) 请求体协议
 # ---------------------------------------------------------------------------
-def test_body_has_only_doc_three_fields():
+def test_body_passes_gpt_image_extension_fields():
+    """gpt-image 系：size/quality/n 等按 OpenAI Images 形状透传。
+
+    2026-11-25 实测：674（jieapi 8001）对带 size/quality/output_format 的提交
+    照常 202 受理并出图。旧实现只发三字段，用户在界面选的尺寸/质量全丢。
+    """
     body = tasks._external_async_image_body(
         _gw_params(size="1024x1024", n=2, quality="high"))
     assert body["model"] == "gpt-image-2.5-flare"
     assert body["image"] == []
-    # size/n/quality 留在 request_log 里，不外发（上游未必认，会 400 拒收）
-    assert "size" not in body and "n" not in body and "quality" not in body
+    assert body["size"] == "1024x1024"
+    assert body["n"] == 2
+    assert body["quality"] == "high"
     assert "_gateway" not in body
+
+
+def test_body_keeps_three_fields_for_non_gpt_image_models():
+    """非 gpt-image（如 doubao-seedream）：仍只发 {model,prompt,image}，多塞会被 400。"""
+    body = tasks._external_async_image_body(
+        _gw_params(model="doubao-seedream-5-0", size="2K", quality="high"))
+    assert set(body) == {"model", "prompt", "image"}
 
 
 def test_body_mask_appended_to_image_list():

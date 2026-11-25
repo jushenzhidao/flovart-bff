@@ -63,7 +63,9 @@ def test_nano_banana_async_respected_not_forced_sync(monkeypatch):
     }))
 
     assert view["mode"] == "async"
-    assert captured["gw"]["path"] == config.GATEWAY_IMAGE_TASKS_PATH
+    # 2026-11-25 起 nano-banana 的 async 走图片异步协议（它只挂在 8001 渠道，
+    # 统一 tasks 端点会把 8001 过滤掉）—— 仍然是 async，绝没被偷偷改成同步。
+    assert captured["gw"]["path"] == config.GATEWAY_ASYNC_IMAGE_SUBMIT_PATH
     assert logs[view["id"]]["mode"] == "async"
     assert "spawn" not in captured  # 绝没被偷偷改成同步
 
@@ -84,7 +86,7 @@ def test_nano_banana_sync_respected_too(monkeypatch):
 
 
 def test_gpt_image_async_untouched(monkeypatch):
-    """普通异步模型不受影响。"""
+    """gpt-image：async 由勾选决定，走图片异步协议（与 nano-banana 同口径）。"""
     captured = {}
     logs = _fake_logs(monkeypatch, captured)
 
@@ -93,6 +95,6 @@ def test_gpt_image_async_untouched(monkeypatch):
     }))
 
     assert view["mode"] == "async"
-    assert captured["gw"]["path"] == config.GATEWAY_IMAGE_TASKS_PATH
+    assert captured["gw"]["path"] == config.GATEWAY_ASYNC_IMAGE_SUBMIT_PATH
     assert logs[view["id"]]["mode"] == "async"
     assert "spawn" not in captured

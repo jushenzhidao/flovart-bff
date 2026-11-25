@@ -753,6 +753,26 @@ def _is_chatfire_async_image_model(model: str) -> bool:
     return any(m.startswith(p) for p in config.GATEWAY_ASYNC_IMAGE_MODELS)
 
 
+# 图片异步协议里允许透传给上游的扩展字段（OpenAI Images 标准形状）。
+# 674（jieapi 8001）实测接受：2026-11-25 带 size/quality/output_format 提交照常受理。
+_ASYNC_IMAGE_EXTRA_FIELDS = (
+    "size", "quality", "background", "output_format", "moderation", "n",
+)
+
+
+def _async_image_extra_fields(params: dict) -> dict:
+    """gpt-image 系（gen1 之后）异步提交时透传尺寸/质量等扩展字段。
+
+    为什么只给 gpt-image：该协议分支同时服务 doubao-seedream 等国产上游，
+    它们的提交体只认 {model,prompt,image[]}，多塞字段可能被直接 400。
+    """
+    model = str(params.get("model") or params.get("model_name") or "").strip().lower()
+    if not model.startswith("gpt-image"):
+        return {}
+    return {f: params[f] for f in _ASYNC_IMAGE_EXTRA_FIELDS
+            if params.get(f) not in (None, "")}
+
+
 async def _submit_chatfire_async_image(uid: int, request_id: str, params: dict,
                                        pat: "str | None" = None) -> dict:
     """Chatfire 异步生图提交：POST {model,prompt,image[]} → 202 {task_id,status=QUEUED}。
@@ -776,6 +796,9 @@ async def _submit_chatfire_async_image(uid: int, request_id: str, params: dict,
         "prompt": prompt,
         "image": params.get("image") if isinstance(params.get("image"), list) else [],
     }
+    # 尺寸/质量/输出格式透传（2026-11-25）：旧实现只发三字段，gpt-image 的
+    # size/quality 全部丢失 —— 用户选 4K 也按上游默认出图。仅 gpt-image 系透传。
+    body.update(_async_image_extra_fields(params))
     # ⭐ 蒙版编辑（2026-09-28）：异步分支此前同样丢弃 mask → gpt-image 蒙版编辑
     # 涂了也白涂。mask 作为第二张图并入 image[]，并在 prompt 里补蒙版语义说明
     # （该端点无独立 mask 参数，多图 + 文字说明是唯一可行形态）。
@@ -1305,6 +1328,7 @@ def _external_async_image_body(params: dict) -> dict:
         "prompt": prompt,
         "image": params.get("image") if isinstance(params.get("image"), list) else [],
     }
+    body.update(_async_image_extra_fields(params))
     mask = params.get("mask")
     if isinstance(mask, str) and mask.strip():
         body["image"] = [*body["image"], mask]

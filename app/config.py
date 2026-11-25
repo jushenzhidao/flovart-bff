@@ -386,9 +386,21 @@ GATEWAY_ASYNC_IMAGE_SUBMIT_PATH: str = os.getenv(
 ).strip().strip("/")
 # 走 Chatfire 异步分支的模型（前缀匹配，逗号分隔，大小写不敏感）。
 # 前端该模型的服务配置仍需 mode=async（params.mode 或管理台 image_model_modes）。
+#
+# ⭐ 2026-11-25：把 gpt-image / nano-banana 也纳入。原因不是「按模型名猜异步」——
+#   异步与否仍由前端「请求方式」勾选（params.mode）决定，这里只决定 **异步时走哪个
+#   协议**。网关 fork 的 async 端点（/async/v1/images/generations → 静态路由
+#   /v1/images/generations/async）在 distributor 侧只放行 8001「高级自定义异步」
+#   渠道；而统一 tasks 端点（v1/video/generations，体为 {type,params}）恰恰把 8001
+#   排除在外。于是「只挂在 8001 渠道上的模型」一旦勾异步，旧走法必然 503/无任务号
+#   （2026-11-25 生产实证：gpt-image-2 报「未指定模型名称」）。
+#   这些模型在网关里只存在于 8001 渠道，只有图片异步协议能打到它。
 GATEWAY_ASYNC_IMAGE_MODELS: list = [
     p.strip().lower()
-    for p in os.getenv("GATEWAY_ASYNC_IMAGE_MODELS", "doubao-seedream").split(",")
+    for p in os.getenv(
+        "GATEWAY_ASYNC_IMAGE_MODELS",
+        "doubao-seedream,gpt-image,nano-banana",
+    ).split(",")
     if p.strip()
 ]
 # 同步调用网关的阻塞超时（秒）：同步生成可能较长，给足余量（前端仍走轮询，BFF 内部 await）。

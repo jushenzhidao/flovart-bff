@@ -14,7 +14,7 @@ import asyncio
 
 import pytest
 
-from app import cloudstore, tasks
+from app import cloudstore, config, tasks
 
 
 # ---------------------------------------------------------------------------
@@ -25,7 +25,12 @@ from app import cloudstore, tasks
     ("doubao-seedream-4-0", True),
     ("Doubao-Seedream-5-0", True),  # 大小写不敏感
     ("doubao-seedance-1-0-pro-250528", False),  # seedance 是视频，不匹配 seedream 前缀
-    ("gpt-image-2", False),
+    # 2026-11-25 起 gpt-image / nano-banana 也走图片异步协议：它们只挂在 8001
+    # 「高级自定义异步」渠道上，而统一 tasks 端点恰恰排除 8001（生产实证必失败）。
+    ("gpt-image-2", True),
+    ("gpt-image-2.5-flare", True),
+    ("gpt-image-2.5-sunburst", True),
+    ("nano-banana-2", True),
     ("gemini-3-pro-image-preview", False),
     ("", False),
 ])
@@ -125,21 +130,43 @@ def test_submit_routes_doubao_to_chatfire_branch(monkeypatch):
     assert view["taskId"] == "doubao_seedream_route1"
 
 
-def test_submit_routes_gpt_async_keeps_generic_tasks_path(monkeypatch):
-    """非 chatfire 模型的 async 行为不变：仍走统一 tasks 端点 {type,params} 包裹体。"""
+def test_submit_routes_gpt_image_async_to_image_async_protocol(monkeypatch):
+    """gpt-image + mode=async → 图片异步协议入口（async/v1/images/generations）。
+
+    2026-11-25 生产实证：网关里 gpt-image / nano-banana 只挂在 8001
+    「高级自定义异步」渠道上；统一 tasks 端点（v1/video/generations）会被
+    distributor 的请求路径过滤器把 8001 排除，上游只能回「未指定模型名称」。
+    图片异步入口反过来**只放行 8001**，正是这些模型唯一能打通的路径。
+    异步与否仍由前端勾选的 params.mode 决定 —— 这里只选协议。
+    """
     captured: dict = {}
     gw_raw = {"task_id": "gw-task-1", "status": "processing"}
     logs = _install_fakes(monkeypatch, captured, gw_raw)
 
     view = asyncio.run(tasks.submit(
         7, "image-gen",
-        {"model": "gpt-image-2", "prompt": "路由测试", "image": [], "mode": "async"}))
+        {"model": "gpt-image-2", "prompt": "路由测试", "image": [], "mode": "async",
+         "size": "1024x1024", "quality": "low"}))
+
+    assert captured["path"] == config.GATEWAY_ASYNC_IMAGE_SUBMIT_PATH
+    assert captured["json"] == {"model": "gpt-image-2", "prompt": "路由测试",
+                                "image": [], "size": "1024x1024", "quality": "low"}
+    assert view["taskId"] == "gw-task-1"
+
+
+def test_submit_keeps_generic_tasks_path_for_non_async_protocol_models(monkeypatch):
+    """不在清单里的模型（如 gemini 系）async 时仍走统一 tasks 端点，行为不变。"""
+    captured: dict = {}
+    gw_raw = {"task_id": "gw-task-2", "status": "processing"}
+    _install_fakes(monkeypatch, captured, gw_raw)
+
+    asyncio.run(tasks.submit(
+        7, "image-gen",
+        {"model": "gemini-3-pro-image-preview", "prompt": "路由测试", "image": [],
+         "mode": "async"}))
 
     assert captured["path"] == tasks.TASK_TYPES["image-gen"]["async_path"]
-    assert captured["json"] == {"type": "image-gen",
-                                "params": {"model": "gpt-image-2", "prompt": "路由测试",
-                                           "image": [], "mode": "async"}}
-    assert view["taskId"] == "gw-task-1"
+    assert captured["json"]["type"] == "image-gen"
 
 
 # ---------------------------------------------------------------------------
