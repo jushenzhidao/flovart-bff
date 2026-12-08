@@ -16,6 +16,7 @@
   DELETE /api/me/media/{media_key}
   GET    /api/me/storage/overview                → {doc_count, media_count, bytes_used, quota_bytes}
 """
+import logging
 import re
 from urllib.parse import unquote
 
@@ -26,6 +27,8 @@ from .. import cloudstore
 from ..resp import ok
 from ..security import require_identity, require_session
 from ..timeutil import iso_to_cn
+
+logger = logging.getLogger("bff.cloud")
 
 router = APIRouter()
 
@@ -130,6 +133,12 @@ async def media_upload(
         message = str(e)
         status = 507 if "配额" in message else 413
         raise HTTPException(status_code=status, detail=message) from e
+    except Exception as e:  # noqa: BLE001
+        # 对象存储故障（凭证签名错/网络/网关）不能让前端看到裸 500「Internal Server Error」，
+        # 换成可读的 503 + 明确文案，真实原因进日志（2026-12-08 OSS SignatureDoesNotMatch）。
+        logger.error("媒体上传写入对象存储失败 uid=%s kind=%s bytes=%s err=%s",
+                     _uid(session), kind, len(blob), e)
+        raise HTTPException(status_code=503, detail="云存储暂时不可用，请稍后重试") from e
     return ok(info)
 
 

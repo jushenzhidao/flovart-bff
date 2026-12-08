@@ -403,6 +403,21 @@ async def _resolve_blob(obj: dict, uid: int) -> "tuple[bytes | None, str | None]
     return None, None
 
 
+def _image_dimensions(blob: bytes) -> "tuple[int, int] | None":
+    """读图片像素宽高（Image.open 惰性解析文件头，不 load 像素）。
+
+    为什么补这个：bffMedia 此前只有 url/mime/mediaKey，上游把 1536x1024 偷偷
+    改成 1254x1254 这种「尺寸漂移」在库里完全看不出来（2026-11-27 排查透明底
+    时才靠人肉下载才发现）。补宽高 + 字节数后，一条 SQL 就能发现交付被降规格。
+    非图片（视频）或损坏字节 → 返回 None，不写这两个字段。
+    """
+    try:
+        with Image.open(BytesIO(blob)) as im:
+            return im.size
+    except Exception:  # noqa: BLE001  解析不了就不写，绝不影响落盘
+        return None
+
+
 async def _persist_outputs(task: dict, task_id: str, uid: int, kind: str = "image",
                            request_id: "str | None" = None) -> dict:
     """任务成功：把 result 内图片/视频落 BFF cloud_media，改写 result 指向 BFF media。
@@ -424,6 +439,7 @@ async def _persist_outputs(task: dict, task_id: str, uid: int, kind: str = "imag
     media_kind = "video" if kind == "video-gen" else "image"
     bff: "list[dict]" = []
     changed = False
+    persist_error = ""
     for obj in outs:
         blob, mime = await _resolve_blob(obj, uid)
         if not blob:
@@ -436,14 +452,37 @@ async def _persist_outputs(task: dict, task_id: str, uid: int, kind: str = "imag
         except ValueError as e:
             logger.warning("落盘产物失败(配额/大小)，跳过: %s", e)
             continue
+        except Exception as e:  # noqa: BLE001
+            # ⭐ 2026-12-08 线上血案：OSS 写失败（`SignatureDoesNotMatch`）会让这里
+            #    抛异常 → 被 _run_sync / 异步分支的 except 捕获 → 整个任务标 failed，
+            #    用户看到「An error occurred (SignatureDoesNotMa...)」而**图其实已经
+            #    生成并扣过费**。
+            #    存储只是归档层：落盘失败绝不能推翻「生成成功」这个事实。这里吞掉
+            #    并保留上游 URL（obj["url"] 不动，前端照常能显示），同时在 result 上
+            #    留 _persistError 供管理台排障，日志按 error 级别打出来曝光凭证问题。
+            persist_error = f"{e.__class__.__name__}: {e}"
+            logger.error("落盘产物失败(存储异常)，已保留上游 URL uid=%s req=%s err=%s",
+                         uid, request_id, persist_error)
+            continue
         obj["url"] = info["url"]
         obj["_bffMediaKey"] = info["media_key"]
-        bff.append({"mediaKey": info["media_key"], "mime": info["mime"], "url": info["url"]})
+        entry = {"mediaKey": info["media_key"], "mime": info["mime"],
+                 "url": info["url"], "bytes": len(blob)}
+        if media_kind == "image":
+            wh = _image_dimensions(blob)
+            if wh:
+                entry["width"], entry["height"] = wh
+        bff.append(entry)
         changed = True
 
     if changed:
         result["bffMedia"] = bff
         _PERSISTED[task_id] = result
+    if persist_error:
+        # 全部产物都没进云（或部分失败）：不写 _PERSISTED 缓存，标记留给管理台/日志；
+        # 前端仍按上游 URL 渲染，用户不会看到一条"生成失败"。
+        result["_persistError"] = persist_error
+        result["_persistFailed"] = len(outs) if not changed else len(outs) - len(bff)
     return task
 
 
@@ -759,6 +798,23 @@ _ASYNC_IMAGE_EXTRA_FIELDS = (
     "size", "quality", "background", "output_format", "moderation", "n",
 )
 
+# gpt-image 系交付格式：未显式指定时一律要求 PNG（2026-11-27）。
+# 为什么必须显式：alpha（透明底）只有 PNG 能承载——JPEG 没有 alpha 位，一旦上游
+# 把默认输出切成 JPEG，用户写的「透明底」只能被画成棋盘格（2026-11-25 17:17 生产
+# 整站 PNG→JPEG，用户观感「模型变笨 + 格子底」，排查一整天，根因就是吃上游默认）。
+# 显式声明后：上游改默认值不再影响我们，从库里 mime 也能第一时间发现被无视。
+# 调用方仍可覆盖（前端能力开关 / 用户自带 Key 的 extraConfig）。
+_DEFAULT_OUTPUT_FORMAT = "png"
+_OUTPUT_FORMAT_MODELS = ("gpt-image",)
+
+
+def _apply_default_output_format(params: dict) -> dict:
+    """gpt-image 系未显式指定 output_format 时补 png（返回新 dict，不改入参）。"""
+    model = str(params.get("model") or params.get("model_name") or "").strip().lower()
+    if not model.startswith(_OUTPUT_FORMAT_MODELS) or params.get("output_format"):
+        return params
+    return {**params, "output_format": _DEFAULT_OUTPUT_FORMAT}
+
 
 def _async_image_extra_fields(params: dict) -> dict:
     """gpt-image 系（gen1 之后）异步提交时透传尺寸/质量等扩展字段。
@@ -769,8 +825,9 @@ def _async_image_extra_fields(params: dict) -> dict:
     model = str(params.get("model") or params.get("model_name") or "").strip().lower()
     if not model.startswith("gpt-image"):
         return {}
-    return {f: params[f] for f in _ASYNC_IMAGE_EXTRA_FIELDS
-            if params.get(f) not in (None, "")}
+    merged = _apply_default_output_format(params)
+    return {f: merged[f] for f in _ASYNC_IMAGE_EXTRA_FIELDS
+            if merged.get(f) not in (None, "")}
 
 
 async def _submit_chatfire_async_image(uid: int, request_id: str, params: dict,
@@ -1084,7 +1141,8 @@ async def _run_sync(uid: int, request_id: str, kind: str, path: str, params: dic
                 parts = [{"text": ""}]  # 无图也无 prompt 的退化请求，维持旧形态
             payload: dict = {"contents": [{"role": "user", "parts": parts}]}
         else:
-            payload = params
+            # gpt-image 系默认要求 PNG 交付（见 _apply_default_output_format 注释）。
+            payload = _apply_default_output_format(params)
         # ⭐ inline-400 自动重试（见 _GEMINI_INLINE_400_MARKERS 注释）：仅 gemini
         # 原生 + 带图请求（inlineData / fileData 形态都算，防再次只认一种漏拦）；
         # 两种错误形态（异常 / 200+error体）都拦。成功或重试耗尽后跳出。
@@ -1840,7 +1898,8 @@ async def _run_tts_sync(uid: int, request_id: str, params: dict) -> None:
         "durationMs": result["durationMs"], "usageChars": result["usageChars"],
     }
     view = {"audio": audio, "bffMedia": [{
-        "mediaKey": info["media_key"], "mime": info["mime"], "url": info["url"]}]}
+        "mediaKey": info["media_key"], "mime": info["mime"], "url": info["url"],
+        "bytes": len(result["audio"])}]}
     await cloudstore.request_log_update(request_id, status="succeeded", result=view)
 
 

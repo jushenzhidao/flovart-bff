@@ -27,6 +27,10 @@ __pycache__/
 # zip 是二进制交付物，应由发布流程产出，不进版本库。
 dist/
 
+# 本地排障留痕（接口实测的请求/响应落盘、探针输出）
+# build/probes/*.json 里可能有上游 URL、令牌前缀、账号 uid，一律不入库。
+build/
+
 # 记忆文件的人工备份
 .workbuddy/memory/*.bak*
 
