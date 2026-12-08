@@ -120,6 +120,13 @@ async def register(body: RegisterBody, request: Request, response: Response):
             return fail("用户名已存在，请直接登录")
         return fail(msg, e.status_code)
 
+    # ⭐ 2026-12-07：把网关建号时自动发的「{username}的初始令牌」改名为纯用户名。
+    # 失败不阻塞注册（函数内部已 try/except，这里再加一层兜底）。
+    try:
+        await na.rename_user_default_token(uid, username)
+    except Exception:
+        logger.exception("注册后重命名默认令牌异常 uid=%s username=%s（不阻塞注册）", uid, username)
+
     # 赠送失败不阻塞注册（promo 内部已回滚占位并记日志）
     gift = await promo.grant_signup(uid)
 

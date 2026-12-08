@@ -583,21 +583,121 @@ def _data_of(body: Any) -> dict:
 
 
 # ---------- 认证（用户态）----------
+# ---------- 访问令牌（PAT）：新版网关的 scoped access_token 契约 ----------
+_PAT_NAME = "flovart-bff"        # BFF 自建访问令牌固定名（便于识别 / 回收）
+_PAT_KEEP_MAX = 5                # 同名令牌堆积到该数量才回收，避免每次登录多花一次 verify
+_ACCESS_TOKEN_CATALOG = "/api/user/access_tokens/catalog"
+_ACCESS_TOKEN_LIST = "/api/user/access_tokens"
+_ACCESS_TOKEN_CREATE = "/api/user/access_tokens"
+
+
+async def _grantable_access_scopes(headers: dict, *,
+                                   client_ip: str | None = None) -> "list[str] | None":
+    """取当前账号可授予的 access token scope 全集，如 ["api_key:read", "profile:read"]。
+
+    新版网关才有 /api/user/access_tokens/catalog；旧网关（无该端点 → 403/404/502）
+    返回 None，调用方回落到 rc.37 的老换令牌路径。
+    """
+    try:
+        body = await request("GET", _ACCESS_TOKEN_CATALOG, headers=headers,
+                             client_ip=client_ip)
+    except NewApiError as e:
+        if e.status_code in (403, 404, 502):
+            return None
+        raise
+    groups = ((body.get("data") or {}).get("groups")) or []
+    scopes = sorted({
+        f"{res.get('resource')}:{act.get('action')}"
+        for group in groups
+        for res in (group.get("resources") or [])
+        for act in (res.get("actions") or [])
+        if res.get("resource") and act.get("action")
+    })
+    return scopes or None
+
+
+async def _security_proof(headers: dict, scope: str, password: str,
+                          context: dict | None = None, *,
+                          client_ip: str | None = None) -> str:
+    """密码换一次性 proof（X-Security-Proof）。上游对失败有计数，绝不重试。"""
+    payload: dict[str, Any] = {"method": "password", "scope": scope,
+                               "password": password}
+    if context is not None:
+        payload["context"] = context
+    body = await request("POST", "/api/verify", headers=headers, json=payload,
+                         client_ip=client_ip)
+    return (body.get("data") or {}).get("proof_token") or ""
+
+
+async def _prune_stale_pats(headers: dict, password: str, *,
+                            client_ip: str | None = None) -> None:
+    """回收堆积的 BFF 同名令牌（上游上限 20 把）。任何失败只记日志，不影响登录。"""
+    try:
+        body = await request("GET", _ACCESS_TOKEN_LIST, headers=headers,
+                             client_ip=client_ip)
+        items = ((body.get("data") or {}).get("items")) or []
+        stale = [it for it in items
+                 if str(it.get("name") or "").startswith(_PAT_NAME)]
+        if len(stale) <= _PAT_KEEP_MAX:
+            return
+        stale.sort(key=lambda it: int(it.get("created_at") or 0))
+        for it in stale[: len(stale) - _PAT_KEEP_MAX]:
+            tid = int(it.get("id") or 0)
+            if tid <= 0:
+                continue
+            proof = await _security_proof(headers, "access_token.revoke", password,
+                                          {"token_id": tid}, client_ip=client_ip)
+            if not proof:
+                continue
+            await request("DELETE", f"{_ACCESS_TOKEN_LIST}/{tid}",
+                          headers={**headers, "X-Security-Proof": proof},
+                          client_ip=client_ip)
+    except Exception:  # noqa: BLE001
+        logger.warning("回收旧访问令牌失败（不影响本次登录）", exc_info=True)
+
+
 async def _mint_access_token(session_token: str, uid: int, password: str, *,
                              client_ip: str | None = None) -> str:
-    """换取账号的系统访问令牌（PAT），兼容新旧网关。
+    """换取账号的系统访问令牌（PAT），兼容三代网关契约。
 
-    ⭐ new-api v1.0.0-rc.37 起引入「安全验证 proof」（middleware/secure_verification.go）：
-    GET /api/user/token（scope=access_token.generate）**无条件**要求 X-Security-Proof 头，
-    缺失即 403「需要安全验证」。无 2FA/Passkey 的账号唯一可用方式是 **password**：
-    先 POST /api/verify（密码换一次性 proof），再带 proof 换 PAT。
+    ① 新版（scoped access_token，2026-12 起）：
+       `access_token.generate` 的 proof 必须绑定 `{scopes, expires_at}` 上下文
+       （service.BindVerificationOperation 强校验，缺 context 直接 400
+       「The action details are invalid.」）；换到的令牌改由
+       `POST /api/user/access_tokens` 创建，需带 X-Security-Proof，且 proof 的
+       context 必须与创建请求的 `{scopes, expires_at}` 完全一致（HMAC 绑定）。
+       旧端点 `GET /api/user/token` 已下线。
+    ② rc.37：`POST /api/verify`（method=password）换 proof，再 `GET /api/user/token`。
+    ③ 更早：连 /api/verify 都没有（未知路由兜底 SPA HTML → 502），直接换。
+
+    scopes 取 catalog 全集（即该账号当前有权做的全部事），保证 BFF 侧的
+    /api/user/self、/api/token/*、/api/log/self 等用户态调用不被 scope 拦。
+    expires_at=0 表示永不过期（与旧 PAT 的长期语义一致）。
+
     proof 与登录会话绑定（SessionID），必须在同一会话内先消费、后归还会话。
-
-    旧版网关没有 /api/verify（未知路由兜底成 SPA HTML → 502），此时跳过 proof
-    直接换——旧网关本来就不拦。除 404/502 外的验证失败（如密码校验不过）绝不重试，
-    原样抛给调用方（该端点有失败计数，重试会锁号）。
+    除 404/502 外的验证失败（如密码校验不过）绝不重试——该端点有失败计数，会锁号。
     """
     headers = user_headers(session_token, uid)
+    scopes = await _grantable_access_scopes(headers, client_ip=client_ip)
+
+    if scopes is not None:
+        context = {"scopes": scopes, "expires_at": 0}
+        proof = await _security_proof(headers, "access_token.generate", password,
+                                      context, client_ip=client_ip)
+        if not proof:
+            raise NewApiError("网关未返回安全验证凭证，请稍后重试", 502)
+        body = await request("POST", _ACCESS_TOKEN_CREATE,
+                            headers={**headers, "X-Security-Proof": proof},
+                            json={"name": _PAT_NAME, "scopes": scopes,
+                                  "expires_at": 0},
+                            client_ip=client_ip)
+        pat = (body.get("data") or {}).get("token") or ""
+        if not pat:
+            raise NewApiError("网关未返回访问令牌，请稍后重试", 502)
+        await _prune_stale_pats(headers, password, client_ip=client_ip)
+        return pat
+
+    # ---- 旧网关：rc.37 及更早 ----
     proof = ""
     try:
         body = await request("POST", "/api/verify", headers=headers,
@@ -666,6 +766,72 @@ async def admin_create_user(username: str, password: str, display_name: str = ""
         if item["username"] == username:
             return item["id"]
     raise NewApiError("建号成功但未找到用户", 500)
+
+
+async def rename_user_default_token(uid: int, username: str) -> bool:
+    """⭐ 2026-12-07：把 new-api 建号时自动发的默认令牌改名为纯用户名。
+
+    背景：new-api 建号时会按 i18n 模板自动建一把令牌
+    （zh: `{username}的初始令牌` / en: `{username}'s initial token`）。
+    flovart 要求后续注册账号的这把 key 名字直接等于用户名，便于在网关面板识别。
+
+    实现：以管理员 PAT + 目标 uid（request_as_user）查该用户 token 列表，
+    定位默认令牌（名字含「初始令牌」/「initial token」；找不到时若只有一把则视为它），
+    再用 PUT /api/token/ 改名。PUT 是整条覆盖语义，故把读到的字段原样回填，
+    只替换 name —— 避免误改额度/白名单/分组等配置。
+
+    ⚠️ 只影响本次新建账号：存量账号已存在旧名令牌不会被扫描重写（本函数只在注册成功后调用一次）。
+    ⚠️ 失败不阻塞注册：由调用方 try/except 吞掉并记 warning。
+
+    @returns 是否成功改名（没找到默认令牌也算 False，不抛异常给注册主流程）。
+    """
+    try:
+        listed = await request_as_user("GET", "/api/token/", int(uid),
+                                       params={"p": 1, "size": 100})
+    except NewApiError as e:
+        logger.warning("重命名默认令牌失败：查询 uid=%s token 列表失败 %s", uid, e.message)
+        return False
+    items = (listed.get("items") or []) if isinstance(listed, dict) else []
+    if not items:
+        return False
+
+    lowered = username.strip().lower()
+    def _is_default_token(item: dict) -> bool:
+        name = str(item.get("name") or "")
+        low = name.lower()
+        return ("初始令牌" in name or "initial token" in low
+                or name == username or low == lowered)
+
+    target = next((t for t in items if _is_default_token(t)), None)
+    if target is None and len(items) == 1:
+        # 上游语言包/版本差异导致名字不匹配时，新账号只有一把令牌 → 视为默认令牌
+        target = items[0]
+    if target is None:
+        logger.warning("重命名默认令牌跳过：uid=%s 有 %s 把 token 但无默认令牌特征", uid, len(items))
+        return False
+
+    # 已是目标名字，幂等跳过（避免无谓的整条覆盖）
+    if str(target.get("name") or "") == username:
+        return True
+
+    payload = {
+        "id": target["id"],
+        "name": username,
+        "expired_time": target.get("expired_time", -1),
+        "remain_quota": target.get("remain_quota", 0),
+        "unlimited_quota": bool(target.get("unlimited_quota", False)),
+        "model_limits_enabled": bool(target.get("model_limits_enabled", False)),
+        "model_limits": target.get("model_limits") or "",
+        "allow_ips": target.get("allow_ips") or "",
+        "group": target.get("group") or "",
+    }
+    try:
+        await request_as_user("PUT", "/api/token/", int(uid), json=payload)
+    except NewApiError as e:
+        logger.warning("重命名默认令牌失败：uid=%s PUT 失败 %s", uid, e.message)
+        return False
+    logger.info("默认令牌已改名：uid=%s -> %s", uid, username)
+    return True
 
 
 async def admin_delete_user(uid: int) -> None:
