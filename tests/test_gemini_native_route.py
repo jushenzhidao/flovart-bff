@@ -165,7 +165,11 @@ def test_run_sync_gpt_keeps_images_endpoint(monkeypatch):
     asyncio.run(tasks._run_sync(7, "req-gpt-1", "image-gen", "v1/images/generations", params))
 
     assert captured["path"] == "v1/images/generations"
-    assert captured["json"] is params  # 原样透传，不改装
+    # gpt-image 系必须显式要 PNG（2026-11-27 血案：吃上游默认 JPEG 会让「透明底」
+    # 变成棋盘格），除该字段外原样透传，不改装入参。
+    assert captured["json"] == {**params, "output_format": "png"}
+    assert captured["json"] is not params  # 返回新 dict，不就地改调用方对象
+    assert "output_format" not in params
     assert logs["req-gpt-1"]["status"] == "succeeded"
 
 

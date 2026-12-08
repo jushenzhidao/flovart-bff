@@ -149,8 +149,10 @@ def test_submit_routes_gpt_image_async_to_image_async_protocol(monkeypatch):
          "size": "1024x1024", "quality": "low"}))
 
     assert captured["path"] == config.GATEWAY_ASYNC_IMAGE_SUBMIT_PATH
+    # gpt-image 系异步提交同样显式要 PNG（透明底只有 PNG 有 alpha），其余字段原样透传
     assert captured["json"] == {"model": "gpt-image-2", "prompt": "路由测试",
-                                "image": [], "size": "1024x1024", "quality": "low"}
+                                "image": [], "size": "1024x1024", "quality": "low",
+                                "output_format": "png"}
     assert view["taskId"] == "gw-task-1"
 
 
